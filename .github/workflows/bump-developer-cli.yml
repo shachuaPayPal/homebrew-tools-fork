@@ -37,16 +37,20 @@ jobs:
     env:
       FORMULA: Formula/developer-cli.rb
       PACKAGE: "@paypal/developer-cli"
-      GH_TOKEN: ${{ github.token }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
       DO_NOT_TRACK: "1"
+    # The token is passed only to the steps that call gh, and checkout doesn't save it
+    # in .git/config, so npm install scripts run by `brew install` can't read it.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Find the target version
         id: target
         env:
+          GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
@@ -69,7 +73,8 @@ jobs:
             || { echo "::error::Unexpected tarball URL: $tarball"; exit 1; }
           [[ "$integrity" == sha512-* ]] || { echo "::error::Missing sha512 integrity for $version"; exit 1; }
 
-          newer=$(python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("."))); print(int(v(sys.argv[2]) > v(sys.argv[1])))' "$current" "$version")
+          # 1 if npm's version is newer than the formula's, 0 if equal, -1 if older.
+          cmp=$(python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("."))); a, b = v(sys.argv[1]), v(sys.argv[2]); print((b > a) - (b < a))' "$current" "$version")
           branch="bump/developer-cli-$version"
 
           if [[ "$DRY_RUN" == true ]]; then
@@ -84,7 +89,8 @@ jobs:
               --json number --jq '.[0].number // empty')
           fi
 
-          if [[ "$newer" != 1 && "$DRY_RUN" != true ]]; then
+          # A dry run may re-test the current version, but never an older one.
+          if [[ "$cmp" -lt 0 || ( "$cmp" -eq 0 && "$DRY_RUN" != true ) ]]; then
             echo "Formula is at $current; npm $ref is $version. Nothing to bump."
             echo "bump=false" >> "$GITHUB_OUTPUT"
           elif [[ -n "$existing_pr" ]]; then
@@ -149,11 +155,14 @@ jobs:
       - name: Open the pull request
         if: steps.target.outputs.bump == 'true' && inputs.dry_run != true
         env:
+          GH_TOKEN: ${{ github.token }}
           CURRENT: ${{ steps.target.outputs.current }}
           VERSION: ${{ steps.target.outputs.version }}
           BRANCH: ${{ steps.target.outputs.branch }}
         run: |
           set -euo pipefail
+          # Checkout didn't persist credentials, so let git push through gh's token.
+          gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
