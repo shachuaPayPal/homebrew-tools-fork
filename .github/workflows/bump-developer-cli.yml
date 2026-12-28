@@ -13,10 +13,6 @@ on:
     - cron: "23 */6 * * *"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to bump to, for example 0.2.0. Leave empty for npm's latest."
-        required: false
-        type: string
       dry_run:
         description: "Check the version, edit and install/test/audit the formula, but don't open a PR. Also runs when the formula is already at that version."
         required: false
@@ -33,7 +29,6 @@ concurrency:
 
 env:
   FORMULA: Formula/developer-cli.rb
-  PACKAGE: "@paypal/developer-cli"
 
 jobs:
   check:
@@ -45,7 +40,6 @@ jobs:
       version: ${{ steps.target.outputs.version }}
       tarball: ${{ steps.target.outputs.tarball }}
       integrity: ${{ steps.target.outputs.integrity }}
-      branch: ${{ steps.target.outputs.branch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -55,7 +49,6 @@ jobs:
         id: target
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUESTED: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           set -euo pipefail
@@ -64,10 +57,7 @@ jobs:
           current=$(sed -nE 's|^  url ".*/developer-cli-([^"/]+)\.tgz"$|\1|p' "$FORMULA")
           [[ "$current" =~ $semver ]] || { echo "::error::Could not read the current version from $FORMULA"; exit 1; }
 
-          ref="${REQUESTED:-latest}"
-          [[ "$ref" == latest || "$ref" =~ $semver ]] || { echo "::error::Version must look like X.Y.Z: $ref"; exit 1; }
-
-          manifest=$(curl -fsSL --retry 3 "https://registry.npmjs.org/@paypal%2fdeveloper-cli/$ref")
+          manifest=$(curl -fsSL --retry 3 "https://registry.npmjs.org/@paypal%2fdeveloper-cli/latest")
           version=$(jq -r '.version' <<<"$manifest")
           tarball=$(jq -r '.dist.tarball' <<<"$manifest")
           integrity=$(jq -r '.dist.integrity' <<<"$manifest")
@@ -81,10 +71,6 @@ jobs:
           cmp=$(python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("."))); a, b = v(sys.argv[1]), v(sys.argv[2]); print((b > a) - (b < a))' "$current" "$version")
           branch="bump/developer-cli-$version"
 
-          if [[ "$DRY_RUN" == true ]]; then
-            echo "Dry run: checking $current -> $version without opening a PR."
-          fi
-
           # Skip a version only when it already has a PR (open, closed or merged). A branch
           # without a PR is left over from a failed run, and the PR step replaces it.
           existing_pr=""
@@ -95,7 +81,7 @@ jobs:
 
           # A dry run may re-test the current version, but never an older one.
           if [[ "$cmp" -lt 0 || ( "$cmp" -eq 0 && "$DRY_RUN" != true ) ]]; then
-            echo "Formula is at $current; npm $ref is $version. Nothing to bump."
+            echo "Formula is at $current; npm latest is $version. Nothing to bump."
             echo "bump=false" >> "$GITHUB_OUTPUT"
           elif [[ -n "$existing_pr" ]]; then
             echo "PR #$existing_pr already proposes $version from $branch. Nothing to do."
@@ -108,7 +94,6 @@ jobs:
               echo "version=$version"
               echo "tarball=$tarball"
               echo "integrity=$integrity"
-              echo "branch=$branch"
             } >> "$GITHUB_OUTPUT"
           fi
 
@@ -175,22 +160,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CURRENT: ${{ needs.check.outputs.current }}
           VERSION: ${{ needs.check.outputs.version }}
-          BRANCH: ${{ needs.check.outputs.branch }}
         run: |
           set -euo pipefail
+          branch="bump/developer-cli-$VERSION"
           # Checkout didn't persist credentials, so let git push through gh's token.
           gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$BRANCH"
+          git switch -c "$branch"
           git commit -am "chore: bump developer-cli to $VERSION"
           # --force replaces a branch left by a run that failed before opening its PR.
           # It never touches a branch with a PR: the version check above skips those.
-          git push --force origin "$BRANCH"
+          git push --force origin "$branch"
 
-          gh pr create --base main --head "$BRANCH" \
+          gh pr create --base main --head "$branch" \
             --title "chore: bump developer-cli to $VERSION" \
-            --body "Moves the \`developer-cli\` formula from $CURRENT to $VERSION, the version npm tags \`latest\` for \`$PACKAGE\`.
+            --body "Moves the \`developer-cli\` formula from $CURRENT to $VERSION, the version npm tags \`latest\` for \`@paypal/developer-cli\`.
 
           The tarball matched npm's published sha512, and \`brew install\`, \`brew test\` and \`brew audit --strict\` passed on macOS in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
 
