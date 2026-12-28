@@ -173,10 +173,17 @@ jobs:
           # It never touches a branch with a PR: the version check above skips those.
           git push --force origin "$branch"
 
-          gh pr create --base main --head "$branch" \
+          new_pr=$(gh pr create --base main --head "$branch" \
             --title "chore: bump developer-cli to $VERSION" \
             --body "Moves the \`developer-cli\` formula from $CURRENT to $VERSION, the version npm tags \`latest\` for \`@paypal/developer-cli\`.
 
           The tarball matched npm's published sha512, and \`brew install\`, \`brew test\` and \`brew audit --strict\` passed on macOS in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
 
-          npm: https://www.npmjs.com/package/@paypal/developer-cli/v/$VERSION"
+          npm: https://www.npmjs.com/package/@paypal/developer-cli/v/$VERSION")
+
+          # This PR is for npm's latest, so any other open bump PR is for an older version.
+          gh pr list --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"bump/developer-cli-\")) | select(.headRefName != \"$branch\") | .number" |
+            while read -r pr; do
+              gh pr close "$pr" --delete-branch --comment "Superseded by $new_pr."
+            done
