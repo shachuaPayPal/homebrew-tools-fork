@@ -2,9 +2,10 @@
 # for @paypal/developer-cli. Runs every 6 hours, and on demand right after a public
 # release is approved on npmjs (`gh workflow run bump-developer-cli.yml`).
 #
-# The formula is installed and tested here, before the PR is opened, because PRs
-# opened with GITHUB_TOKEN don't trigger other workflows. Run it with dry_run to check
-# everything except opening the PR, even when the formula is already up to date.
+# The version check runs on Ubuntu. Only when there's something to bump does a macOS
+# job install and test the formula, before the PR is opened, because PRs opened with
+# GITHUB_TOKEN don't trigger other workflows. Run it with dry_run to check everything
+# except opening the PR, even when the formula is already up to date.
 name: Bump developer-cli
 
 on:
@@ -30,18 +31,21 @@ concurrency:
   group: bump-developer-cli
   cancel-in-progress: false
 
+env:
+  FORMULA: Formula/developer-cli.rb
+  PACKAGE: "@paypal/developer-cli"
+
 jobs:
-  bump:
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      FORMULA: Formula/developer-cli.rb
-      PACKAGE: "@paypal/developer-cli"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_ANALYTICS: "1"
-      DO_NOT_TRACK: "1"
-    # The token is passed only to the steps that call gh, and checkout doesn't save it
-    # in .git/config, so npm install scripts run by `brew install` can't read it.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      bump: ${{ steps.target.outputs.bump }}
+      current: ${{ steps.target.outputs.current }}
+      version: ${{ steps.target.outputs.version }}
+      tarball: ${{ steps.target.outputs.tarball }}
+      integrity: ${{ steps.target.outputs.integrity }}
+      branch: ${{ steps.target.outputs.branch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -108,12 +112,27 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
 
+  bump:
+    needs: check
+    if: needs.check.outputs.bump == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      DO_NOT_TRACK: "1"
+    # The token is passed only to the steps that call gh, and checkout doesn't save it
+    # in .git/config, so npm install scripts run by `brew install` can't read it.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Download and verify the tarball
         id: tarball
-        if: steps.target.outputs.bump == 'true'
         env:
-          TARBALL: ${{ steps.target.outputs.tarball }}
-          INTEGRITY: ${{ steps.target.outputs.integrity }}
+          TARBALL: ${{ needs.check.outputs.tarball }}
+          INTEGRITY: ${{ needs.check.outputs.integrity }}
         run: |
           set -euo pipefail
           file="$RUNNER_TEMP/developer-cli.tgz"
@@ -125,9 +144,8 @@ jobs:
           echo "sha256=$(shasum -a 256 "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Update the formula
-        if: steps.target.outputs.bump == 'true'
         env:
-          URL: ${{ steps.target.outputs.tarball }}
+          URL: ${{ needs.check.outputs.tarball }}
           SHA256: ${{ steps.tarball.outputs.sha256 }}
         run: |
           set -euo pipefail
@@ -137,7 +155,6 @@ jobs:
           git diff
 
       - name: Install and test the formula
-        if: steps.target.outputs.bump == 'true'
         run: |
           set -euo pipefail
           tap_dir="$(brew --repository)/Library/Taps/paypal/homebrew-tools"
@@ -153,12 +170,12 @@ jobs:
           brew audit --strict --formula paypal/tools/developer-cli
 
       - name: Open the pull request
-        if: steps.target.outputs.bump == 'true' && inputs.dry_run != true
+        if: inputs.dry_run != true
         env:
           GH_TOKEN: ${{ github.token }}
-          CURRENT: ${{ steps.target.outputs.current }}
-          VERSION: ${{ steps.target.outputs.version }}
-          BRANCH: ${{ steps.target.outputs.branch }}
+          CURRENT: ${{ needs.check.outputs.current }}
+          VERSION: ${{ needs.check.outputs.version }}
+          BRANCH: ${{ needs.check.outputs.branch }}
         run: |
           set -euo pipefail
           # Checkout didn't persist credentials, so let git push through gh's token.
