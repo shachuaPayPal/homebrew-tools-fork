@@ -4,9 +4,10 @@
 #
 # The version check and the PR run on Ubuntu, so a PR opens even when no macOS runner
 # is free. A macOS job then installs and tests the PR's commit and reports the result
-# as the "macOS install/test/audit" status on the PR. If it stays pending, re-run the
-# failed job from the run page. Run it with dry_run to check everything except opening
-# the PR, even when the formula is already up to date.
+# as the "macOS install/test/audit" status on the PR. If the macOS job never reports
+# (usually no runner was free), the workflow dispatches itself to test that commit
+# again, up to MAX_ATTEMPTS runs. Run it with dry_run to check everything except
+# opening the PR, even when the formula is already up to date.
 name: Bump developer-cli
 
 on:
@@ -19,19 +20,31 @@ on:
         required: false
         type: boolean
         default: false
+      test_sha:
+        description: "Set by the workflow when it retries: only run the macOS test on this bump PR commit."
+        required: false
+        type: string
+      attempt:
+        description: "Set by the workflow when it retries: which attempt this is."
+        required: false
+        type: number
+        default: 1
 
 permissions: {}
 
+# Retries get their own group, so a scheduled run queued behind them can't cancel them.
 concurrency:
-  group: bump-developer-cli
+  group: ${{ inputs.test_sha && format('bump-developer-cli-retest-{0}', inputs.test_sha) || 'bump-developer-cli' }}
   cancel-in-progress: false
 
 env:
   FORMULA: Formula/developer-cli.rb
   STATUS_CONTEXT: macOS install/test/audit
+  MAX_ATTEMPTS: 20
 
 jobs:
   check:
+    if: ${{ !inputs.test_sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -187,6 +200,7 @@ jobs:
 
   test:
     needs: [check, pr]
+    if: ${{ !cancelled() && (needs.pr.result == 'success' || inputs.test_sha) }}
     runs-on: macos-latest
     timeout-minutes: 30
     # Read-only apart from setting the commit status: this job runs npm install scripts.
@@ -201,11 +215,12 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # The PR's commit, or for a dry run the commit the workflow ran on.
-          ref: ${{ needs.pr.outputs.sha || github.sha }}
+          ref: ${{ inputs.test_sha || needs.pr.outputs.sha || github.sha }}
           persist-credentials: false
 
       - name: Update the formula
-        # Already done on the PR's commit; a dry run has no commit, so edit it here.
+        # The PR's commit already has the edit; a dry run has no commit, so edit it here.
+        if: inputs.dry_run == true
         env:
           URL: ${{ needs.check.outputs.tarball }}
           SHA256: ${{ needs.pr.outputs.sha256 }}
@@ -232,10 +247,10 @@ jobs:
           brew audit --strict --formula paypal/tools/developer-cli
 
       - name: Report the result on the PR
-        if: always() && needs.pr.outputs.sha != ''
+        if: ${{ always() && (inputs.test_sha || needs.pr.outputs.sha) }}
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.pr.outputs.sha }}
+          SHA: ${{ inputs.test_sha || needs.pr.outputs.sha }}
           OUTCOME: ${{ steps.test.outcome }}
         run: |
           set -euo pipefail
@@ -246,3 +261,36 @@ jobs:
           fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+
+  retry:
+    needs: [pr, test]
+    # The status is still pending only if the macOS job never reported: usually no runner
+    # was free (GitHub gives up after about 15 minutes), or the run was cancelled.
+    if: ${{ always() && (inputs.test_sha || needs.pr.outputs.sha) && needs.test.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      statuses: read
+    steps:
+      - name: Retry the macOS test if it never reported
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.test_sha || needs.pr.outputs.sha }}
+          ATTEMPT: ${{ inputs.attempt || 1 }}
+        run: |
+          set -euo pipefail
+          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" \
+            --jq "[.[] | select(.context == \"$STATUS_CONTEXT\")][0].state // empty")
+          if [[ "$state" != pending ]]; then
+            echo "The macOS test reported '$state'; not retrying."
+            exit 0
+          fi
+          if (( ATTEMPT >= MAX_ATTEMPTS )); then
+            echo "::error::No macOS result for $SHA after $ATTEMPT attempts. Re-run the failed jobs, or dispatch with test_sha=$SHA."
+            exit 1
+          fi
+          next=$((ATTEMPT + 1))
+          echo "No macOS result yet; dispatching attempt $next of $MAX_ATTEMPTS."
+          gh workflow run bump-developer-cli.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f test_sha="$SHA" -f attempt="$next"
