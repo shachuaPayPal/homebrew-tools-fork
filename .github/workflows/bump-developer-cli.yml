@@ -178,11 +178,12 @@ jobs:
           npm: https://www.npmjs.com/package/@paypal/developer-cli/v/$VERSION")
 
           # This PR is for npm's latest, so any other open bump PR is for an older version.
+          # Best effort: the new PR is already open, so a failure here mustn't block its test.
           gh pr list --state open --json number,headRefName \
             --jq ".[] | select(.headRefName | startswith(\"bump/developer-cli-\")) | select(.headRefName != \"$branch\") | .number" |
             while read -r pr; do
-              gh pr close "$pr" --delete-branch --comment "Superseded by $new_pr."
-            done
+              gh pr close "$pr" --delete-branch --comment "Superseded by $new_pr." || echo "::warning::Could not close #$pr"
+            done || echo "::warning::Could not list older bump PRs to close"
 
   test:
     needs: [check, pr]
