@@ -4,10 +4,11 @@
 #
 # The version check and the PR run on Ubuntu, so a PR opens even when no macOS runner
 # is free. A macOS job then installs and tests the PR's commit and reports the result
-# as the "macOS install/test/audit" status on the PR. If the macOS job never reports
-# (usually no runner was free), the workflow dispatches itself to test that commit
-# again, up to MAX_ATTEMPTS runs. Run it with dry_run to check everything except
-# opening the PR, even when the formula is already up to date.
+# as the "macOS install/test/audit" status on the PR, and comments the result there so
+# the requested reviewers are notified. If the macOS job never reports (usually no
+# runner was free), the workflow dispatches itself to test that commit again, up to
+# MAX_ATTEMPTS runs. Run it with dry_run to check everything except opening the PR,
+# even when the formula is already up to date.
 name: Bump developer-cli
 
 on:
@@ -262,32 +263,55 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
 
-  retry:
+  report:
     needs: [pr, test]
-    # The status is still pending only if the macOS job never reported: usually no runner
-    # was free (GitHub gives up after about 15 minutes), or the run was cancelled.
-    if: ${{ always() && (inputs.test_sha || needs.pr.outputs.sha) && needs.test.result != 'success' }}
+    # Comments the final result on the PR. The status is still pending only if the macOS
+    # job never reported: usually no runner was free (GitHub gives up after about 15
+    # minutes), or the run was cancelled. Then it dispatches the test again.
+    if: ${{ always() && (inputs.test_sha || needs.pr.outputs.sha) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
+      pull-requests: write
       statuses: read
     steps:
-      - name: Retry the macOS test if it never reported
+      - name: Comment the result, or retry the macOS test
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ inputs.test_sha || needs.pr.outputs.sha }}
           ATTEMPT: ${{ inputs.attempt || 1 }}
         run: |
           set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" \
             --jq "[.[] | select(.context == \"$STATUS_CONTEXT\")][0].state // empty")
-          if [[ "$state" != pending ]]; then
-            echo "The macOS test reported '$state'; not retrying."
-            exit 0
-          fi
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '[.[] | select(.state == "open")][0].number // empty')
+
+          comment() {
+            if [[ -z "$pr" ]]; then
+              echo "No open PR for $SHA; not commenting."
+              return 0
+            fi
+            gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body "$1" || echo "::warning::Could not comment on #$pr"
+          }
+
+          case "$state" in
+            success)
+              comment "✅ \`$STATUS_CONTEXT\` passed on macOS ([run]($run_url)). Ready to merge."
+              exit 0 ;;
+            failure)
+              comment "❌ \`$STATUS_CONTEXT\` failed on macOS ([run]($run_url)). Don't merge until it passes; the README explains how to re-test after a fix."
+              exit 0 ;;
+            pending) ;;
+            *)
+              echo "Status is '$state'; nothing to do."
+              exit 0 ;;
+          esac
+
           if (( ATTEMPT >= MAX_ATTEMPTS )); then
-            echo "::error::No macOS result for $SHA after $ATTEMPT attempts. Re-run the failed jobs, or dispatch with test_sha=$SHA."
+            comment "⚠️ No macOS runner after $ATTEMPT attempts, so \`$STATUS_CONTEXT\` hasn't run. To try again, run \`gh workflow run bump-developer-cli.yml -f test_sha=$SHA\`."
+            echo "::error::No macOS result for $SHA after $ATTEMPT attempts."
             exit 1
           fi
           next=$((ATTEMPT + 1))
