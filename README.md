@@ -45,7 +45,7 @@ brew upgrade paypal/tools/developer-cli
 brew uninstall paypal/tools/developer-cli
 ```
 
-## Updating the formula
+## Updating developer-cli
 
 A workflow opens a PR when npm tags a new `@paypal/developer-cli` version as `latest`. It checks every 6 hours, or you can run `gh workflow run bump-developer-cli.yml`. Merge a bump PR only after its `macOS install/test/audit` status has passed on the PR's latest commit.
 
